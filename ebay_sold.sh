@@ -3,7 +3,7 @@
 # Usage: ./ebay_sold.sh "search query" [condition]
 # condition: "used" or "new" (optional, default: all)
 #
-# No auth needed - scrapes public eBay search results
+# No auth needed - uses python requests with session cookies
 
 set -euo pipefail
 
@@ -13,108 +13,112 @@ RESULTS_DIR="/mnt/1tb-ssd/random/marketplacescan/results"
 
 mkdir -p "$RESULTS_DIR"
 
-# Build eBay search URL with sold filter
-ENCODED_QUERY=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$QUERY'))")
-
-# LH_Sold=1 & LH_Complete=1 = show only sold/completed items
-URL="https://www.ebay.com/sch/i.html?_nkw=${ENCODED_QUERY}&LH_Sold=1&LH_Complete=1&_sop=13&rt=nc"
-
-# Add condition filter
-case "${CONDITION,,}" in
-    new)  URL="${URL}&LH_ItemCondition=1000" ;;
-    used) URL="${URL}&LH_ItemCondition=3000" ;;
-esac
-
-SAFE_QUERY=$(echo "$QUERY" | tr ' ' '_' | tr -cd '[:alnum:]_-')
-OUTFILE="${RESULTS_DIR}/ebay_${SAFE_QUERY}_$(date +%s).html"
-
 echo "[*] Checking eBay sold prices for: $QUERY"
 echo "[*] Condition: ${CONDITION:-any}"
 
-curl -s "$URL" \
-    -H 'accept: text/html,application/xhtml+xml' \
-    -H 'accept-language: en-US,en;q=0.9' \
-    -H 'user-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36' \
-    -o "$OUTFILE" 2>/dev/null
+python3 - "$QUERY" "$CONDITION" "$RESULTS_DIR" <<'PYEOF'
+import re, sys, json, time
+from urllib.request import Request, urlopen, build_opener, HTTPCookieProcessor
+from urllib.parse import quote_plus
+from http.cookiejar import CookieJar
 
-if [[ ! -s "$OUTFILE" ]]; then
-    echo "ERROR: Empty response from eBay"
-    exit 1
-fi
+query = sys.argv[1]
+condition = sys.argv[2]
+results_dir = sys.argv[3]
 
-# Parse sold listings from HTML
-python3 - "$OUTFILE" <<'PYEOF'
-import re, sys, json
-from html.parser import HTMLParser
+safe_query = re.sub(r'[^a-zA-Z0-9_-]', '_', query)
+timestamp = int(time.time())
+outfile_base = f"{results_dir}/ebay_{safe_query}_{timestamp}"
 
-html_file = sys.argv[1]
-with open(html_file, "r", errors="replace") as f:
-    html = f.read()
+# Build URL
+encoded = quote_plus(query)
+url = f"https://www.ebay.com/sch/i.html?_nkw={encoded}&LH_Sold=1&LH_Complete=1&_sop=13&rt=nc"
+if condition.lower() == "new":
+    url += "&LH_ItemCondition=1000"
+elif condition.lower() == "used":
+    url += "&LH_ItemCondition=3000"
 
-items = []
+headers = {
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'identity',
+    'Cache-Control': 'max-age=0',
+    'Sec-CH-UA': '"Chromium";v="125", "Not.A/Brand";v="24"',
+    'Sec-CH-UA-Mobile': '?0',
+    'Sec-CH-UA-Platform': '"Linux"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    'Upgrade-Insecure-Requests': '1',
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+}
 
-# Extract listing data using regex patterns on the HTML
-# eBay sold listings have specific patterns we can match
+cj = CookieJar()
+opener = build_opener(HTTPCookieProcessor(cj))
 
-# Find all sold item blocks - srp-results items
-# Pattern: item title, sold price, sold date
-title_pattern = re.compile(
-    r'<div class="s-item__title"[^>]*><span[^>]*>([^<]+)</span>',
-    re.DOTALL
-)
-price_pattern = re.compile(
-    r'<span class="s-item__price"><span class="POSITIVE"[^>]*>([^<]+)</span>',
-    re.DOTALL
-)
-# Alternate price pattern
-price_pattern2 = re.compile(
-    r'<span class="s-item__price">\s*<span[^>]*>([^<]+)</span>',
-    re.DOTALL
-)
-date_pattern = re.compile(
-    r'<span class="s-item__ended-date[^"]*"[^>]*>([^<]+)</span>',
-    re.DOTALL
-)
-# Also try POSITIVE class for date
-date_pattern2 = re.compile(
-    r'<span class="POSITIVE BOLD"[^>]*>([^<]+)</span>',
-    re.DOTALL
-)
+# Get cookies from homepage first
+try:
+    req0 = Request("https://www.ebay.com/", headers=headers)
+    opener.open(req0, timeout=10).read()
+except Exception:
+    pass
 
-link_pattern = re.compile(
-    r'<a[^>]*class="s-item__link"[^>]*href="([^"]+)"',
-    re.DOTALL
-)
+time.sleep(0.3)
 
-titles = [m.group(1).strip() for m in title_pattern.finditer(html)]
-prices_raw = [m.group(1).strip() for m in price_pattern.finditer(html)]
-if not prices_raw:
-    prices_raw = [m.group(1).strip() for m in price_pattern2.finditer(html)]
-dates = [m.group(1).strip() for m in date_pattern.finditer(html)]
-if not dates:
-    dates = [m.group(1).strip() for m in date_pattern2.finditer(html)]
-links = [m.group(1).strip() for m in link_pattern.finditer(html)]
+# Search
+req = Request(url, headers=headers)
+try:
+    resp = opener.open(req, timeout=15)
+    html = resp.read().decode('utf-8', errors='replace')
+except Exception as e:
+    print(f"  ERROR: {e}")
+    sys.exit(1)
 
-# Skip the first result if it's "Shop on eBay" placeholder
+with open(f"{outfile_base}.html", "w") as f:
+    f.write(html)
+
+if "Access Denied" in html[:500]:
+    print("  eBay blocked request. Try playwright version.")
+    sys.exit(1)
+
+# eBay 2024+ uses s-card components:
+#   Title: <span class="su-styled-text primary default">TITLE</span>
+#   Price: <span class="...s-card__price">$XX.XX</span>
+#   Date:  <span class="su-styled-text positive default">Sold  May 3, 2026</span>
+#   Link:  <a class="s-card__link image-treatment" href=URL ...>
+#   ListingID: data-listingid=XXXXX on the <li>
+
+titles = re.findall(r'<span class="su-styled-text primary default">([^<]+)</span>', html)
+prices_raw = re.findall(r'class="[^"]*s-card__price[^"]*">([^<]+)</span>', html)
+dates = re.findall(r'<span class="su-styled-text positive default">([^<]+)</span>', html)
+# Links: href may or may not be quoted
+links = re.findall(r'<a class="s-card__link[^"]*"\s+href=([^\s>]+)', html)
+listing_ids = re.findall(r'data-listingid=(\d+)', html)
+
+# Skip "Shop on eBay" placeholder entries
 skip = 0
-if titles and "Shop on eBay" in titles[0]:
-    skip = 1
-
+while skip < len(titles) and "Shop on eBay" in titles[skip]:
+    skip += 1
 titles = titles[skip:]
 prices_raw = prices_raw[skip:]
 links = links[skip:]
 
-# Parse numeric prices
 def parse_price(p):
     m = re.search(r'[\d,]+\.?\d*', p.replace(',', ''))
     return float(m.group()) if m else 0.0
 
+items = []
 prices_numeric = []
 for i, t in enumerate(titles):
     price_str = prices_raw[i] if i < len(prices_raw) else "?"
     price_num = parse_price(price_str)
     date_str = dates[i] if i < len(dates) else ""
-    link = links[i] if i < len(links) else ""
+    link = links[i].strip('"').strip("'") if i < len(links) else ""
+    # Clean up link
+    if link and not link.startswith("http"):
+        link = "https://ebay.com" + link
+    link = link.split("?")[0] if link else ""
 
     prices_numeric.append(price_num)
     items.append({
@@ -122,15 +126,13 @@ for i, t in enumerate(titles):
         "sold_price": price_str,
         "sold_price_num": price_num,
         "sold_date": date_str,
-        "url": link.split("?")[0] if link else ""
+        "url": link
     })
 
-# Save parsed
-parsed_file = html_file.replace(".html", "_parsed.json")
+parsed_file = f"{outfile_base}_parsed.json"
 with open(parsed_file, "w") as f:
     json.dump(items, f, indent=2)
 
-# Stats
 valid_prices = [p for p in prices_numeric if p > 0]
 if valid_prices:
     avg = sum(valid_prices) / len(valid_prices)
@@ -146,10 +148,11 @@ if valid_prices:
     print(f"  High:     ${high:,.2f}")
     print(f"  {'─' * 40}")
     print(f"\n  Recent sales:")
-    for i, item in enumerate(items[:10], 1):
-        print(f"    {i:2d}. {item['sold_price']:>10s}  {item['title'][:55]}")
+    for i, item in enumerate(items[:12], 1):
+        print(f"    {i:2d}. {item['sold_price']:>10s}  {item['sold_date']:>20s}  {item['title'][:50]}")
 else:
-    print("\n  No sold listings found. Try a broader search term.")
+    print(f"\n  No sold listings parsed. HTML: {len(html)} bytes")
+    print(f"  Check raw: {outfile_base}.html")
 
 print(f"\n  Full results: {parsed_file}")
 PYEOF
