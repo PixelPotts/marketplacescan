@@ -5,6 +5,8 @@
 set -euo pipefail
 
 CONFIG_DIR="$HOME/.config/marketplacescan"
+TMPFILE=$(mktemp /tmp/fbmp_curl_XXXXX.txt)
+trap "rm -f $TMPFILE" EXIT
 mkdir -p "$CONFIG_DIR"
 
 cat <<'BANNER'
@@ -49,38 +51,53 @@ echo "═══ STEP 3: Trigger a Marketplace Search ═══"
 echo ""
 echo "  1. In the Marketplace search bar, type something simple like: chair"
 echo "  2. Press Enter to search"
-echo "  3. You should see several 'graphql' requests appear in the Network tab"
+echo "  3. WAIT for results to load (you should see listing cards appear)"
+echo "  4. You should see several 'graphql' requests in the Network tab"
 echo ""
-echo "     ┌─────────────────────────────────────────────────┐"
-echo "     │ Filter: [graphql_________________]               │"
-echo "     │                                                  │"
-echo "     │  Name               Status  Type                 │"
-echo "     │  graphql            200     fetch    ◄── this    │"
-echo "     │  graphql            200     fetch                │"
-echo "     │  graphql            200     fetch                │"
-echo "     └─────────────────────────────────────────────────┘"
-echo ""
-echo "  4. Click on each 'graphql' request and look at the 'Payload' tab"
-echo "  5. Look for one where the payload contains:"
-echo "       doc_id: (some number)"
-echo "       variables: (JSON with 'marketplace' or 'buyLocation' in it)"
-echo ""
-echo "     ┌─────────────────────────────────────────────────┐"
-echo "     │ Headers  Preview  Response  [Payload]            │"
-echo "     │                                                  │"
-echo "     │  Form Data:                                      │"
-echo "     │    fb_dtsg: AQHR...long_token...                 │"
-echo "     │    doc_id: 7997834063559953        ◄── NEED THIS │"
-echo "     │    variables: {\"buyLocation\":...  ◄── GOOD SIGN │"
-echo "     └─────────────────────────────────────────────────┘"
-echo ""
-echo "  TIP: If you see multiple graphql requests, the marketplace"
-echo "       search one usually has 'buyLocation' in the variables."
-echo ""
-read -p "  Press Enter when you've found the right graphql request... "
+read -p "  Press Enter when results have loaded... "
 
 echo ""
-echo "═══ STEP 4: Copy as cURL ═══"
+echo "═══ STEP 4: Find the RIGHT GraphQL request ═══"
+echo ""
+echo "  IMPORTANT: There will be MULTIPLE graphql requests. You need the"
+echo "  SEARCH RESULTS one, NOT the search-history mutation."
+echo ""
+echo "  Click each graphql request and check the 'Payload' tab."
+echo "  Look at the 'fb_api_req_friendly_name' field:"
+echo ""
+echo "     ┌─────────────────────────────────────────────────────┐"
+echo "     │ Headers  Preview  Response  [Payload]                │"
+echo "     │                                                      │"
+echo "     │  Form Data:                                          │"
+echo "     │    fb_api_req_friendly_name:                         │"
+echo "     │                                                      │"
+echo "     │  ✗ WRONG (skip these):                               │"
+echo "     │    ...HistoryAddInterestedSearchMutation              │"
+echo "     │    ...LogMarketplace...                               │"
+echo "     │    ...Mutation (anything ending in Mutation)          │"
+echo "     │                                                      │"
+echo "     │  ✓ CORRECT (use this one):                           │"
+echo "     │    ...MarketplaceSearch...Query                       │"
+echo "     │    ...SearchContent...Query                           │"
+echo "     │    ...CategoryFeed...Query                            │"
+echo "     │    (anything ending in 'Query' with 'Search' in it)  │"
+echo "     │                                                      │"
+echo "     │  Also confirm the variables field contains:           │"
+echo "     │    \"buyLocation\" or \"latitude\"                       │"
+echo "     │    \"count\": 24 (or similar number)                   │"
+echo "     └─────────────────────────────────────────────────────┘"
+echo ""
+echo "  TIP: The correct request is usually the LARGEST one by Size."
+echo "       You can click the 'Size' column header to sort."
+echo ""
+echo "  TIP: If you click 'Preview' tab, the correct request will"
+echo "       have a big nested structure with listing titles/prices."
+echo "       The wrong ones will just have {\"data\":{\"...\":null}}"
+echo ""
+read -p "  Press Enter when you've found the search results request... "
+
+echo ""
+echo "═══ STEP 5: Copy as cURL ═══"
 echo ""
 echo "  1. RIGHT-CLICK on that graphql request in the Name column"
 echo "  2. Go to: Copy → Copy as cURL (bash)"
@@ -97,10 +114,8 @@ echo "     │  │  └──────────────────�
 echo "     │  └──────────────────────────┘                    │"
 echo "     └─────────────────────────────────────────────────┘"
 echo ""
-echo "  3. The curl command is now in your clipboard."
-echo ""
 
-echo "═══ STEP 5: Paste it here ═══"
+echo "═══ STEP 6: Paste it here ═══"
 echo ""
 echo "  Paste the entire curl command below."
 echo "  It will be VERY long (multiple lines). That's normal."
@@ -109,13 +124,13 @@ echo ""
 echo "  (Paste now, then type END on its own line when done):"
 echo ""
 
-CURL_CMD=""
+# Save curl to a temp file (avoids bash variable expansion issues)
 while IFS= read -r line; do
     [[ "$line" == "END" ]] && break
-    CURL_CMD="${CURL_CMD}${line} "
+    printf '%s ' "$line" >> "$TMPFILE"
 done
 
-if [[ -z "$CURL_CMD" ]]; then
+if [[ ! -s "$TMPFILE" ]]; then
     echo "ERROR: No curl command received."
     exit 1
 fi
@@ -123,105 +138,111 @@ fi
 echo ""
 echo "[*] Parsing your curl command..."
 
-# Extract all the pieces we need
-python3 - "$CONFIG_DIR" <<PYEOF
+# Parse with Python reading from the temp file (not via bash variable)
+python3 /dev/stdin "$CONFIG_DIR" "$TMPFILE" <<'PYEOF'
 import re, sys, json
+from urllib.parse import unquote
 
 config_dir = sys.argv[1]
-curl_cmd = """${CURL_CMD}"""
+tmpfile = sys.argv[2]
+
+with open(tmpfile, "r") as f:
+    curl_cmd = f.read()
 
 config = {}
 
-# Extract cookie header
-cookie_match = re.search(r"-H\s+'cookie:\s*([^']+)'", curl_cmd, re.IGNORECASE)
+# ── Extract cookie header ──
+# Chrome "Copy as cURL" uses single quotes: -H 'cookie: ...'
+cookie_match = re.search(r"""-H\s+'[Cc]ookie:\s*([^']+)'""", curl_cmd)
 if not cookie_match:
-    cookie_match = re.search(r'-H\s+"cookie:\s*([^"]+)"', curl_cmd, re.IGNORECASE)
+    cookie_match = re.search(r"""-H\s+"[Cc]ookie:\s*([^"]+)" """, curl_cmd)
 if cookie_match:
-    config["cookies"] = cookie_match.group(1)
-    print("  ✓ Cookies extracted")
+    config["cookies"] = cookie_match.group(1).strip()
+    print(f"  ✓ Cookies extracted ({len(config['cookies'])} chars)")
 else:
-    print("  ✗ WARNING: Could not find cookies in curl command")
+    print("  ✗ WARNING: Could not find cookies")
 
-# Extract all headers (we'll save them all)
+# ── Extract all headers ──
 headers = {}
-for m in re.finditer(r"-H\s+'([^:]+):\s*([^']*)'", curl_cmd):
-    headers[m.group(1).lower()] = m.group(2)
-for m in re.finditer(r'-H\s+"([^:]+):\s*([^"]*)"', curl_cmd):
-    headers[m.group(1).lower()] = m.group(2)
+for m in re.finditer(r"""-H\s+'([^:]+):\s*((?:[^'\\]|\\.)*)'""", curl_cmd):
+    headers[m.group(1).strip().lower()] = m.group(2).strip()
+for m in re.finditer(r"""-H\s+"([^:]+):\s*((?:[^"\\]|\\.)*)" """, curl_cmd):
+    headers[m.group(1).strip().lower()] = m.group(2).strip()
 config["headers"] = headers
 print(f"  ✓ {len(headers)} headers extracted")
 
-# Extract POST data - look for fb_dtsg
-dtsg_match = re.search(r'fb_dtsg=([^&\s]+)', curl_cmd)
-if dtsg_match:
-    config["fb_dtsg"] = dtsg_match.group(1)
-    print("  ✓ fb_dtsg token extracted")
+# ── Extract POST body ──
+# The --data-raw or --data or -d section contains all tokens
+# Chrome formats: --data-raw 'key=val&key=val...'
+body = ""
+body_match = re.search(r"""--data(?:-raw)?\s+'((?:[^'\\]|\\.)*)'""", curl_cmd)
+if not body_match:
+    body_match = re.search(r"""--data(?:-raw)?\s+"((?:[^"\\]|\\.)*)" """, curl_cmd)
+if not body_match:
+    # Sometimes it's --data-urlencode or just inline
+    body_match = re.search(r"""--data(?:-raw)?\s+(\S+)""", curl_cmd)
+if body_match:
+    body = unquote(body_match.group(1))
+    print(f"  ✓ POST body found ({len(body)} chars)")
 else:
-    print("  ✗ WARNING: Could not find fb_dtsg token")
+    # Fall back to searching the whole curl command for known tokens
+    body = curl_cmd
+    print("  ⚠ Could not isolate POST body, searching full command")
 
-# Extract doc_id
-docid_match = re.search(r'doc_id=(\d+)', curl_cmd)
-if docid_match:
-    config["doc_id"] = docid_match.group(1)
-    print(f"  ✓ doc_id extracted: {docid_match.group(1)}")
+# ── Extract individual tokens from body ──
+def extract(pattern, source, label):
+    m = re.search(pattern, source)
+    if m:
+        val = unquote(m.group(1))
+        config[label] = val
+        return val
+    return None
+
+fb_dtsg = extract(r'fb_dtsg=([^&\s\'\"]+)', body, "fb_dtsg")
+if fb_dtsg:
+    print(f"  ✓ fb_dtsg: {fb_dtsg[:20]}...")
 else:
-    print("  ✗ WARNING: Could not find doc_id")
+    print("  ✗ WARNING: No fb_dtsg token")
 
-# Extract __user
-user_match = re.search(r'__user=(\d+)', curl_cmd)
-if user_match:
-    config["user_id"] = user_match.group(1)
-    print(f"  ✓ user_id extracted: {user_match.group(1)}")
+doc_id = extract(r'doc_id=(\d+)', body, "doc_id")
+if doc_id:
+    print(f"  ✓ doc_id: {doc_id}")
+else:
+    print("  ✗ WARNING: No doc_id")
 
-# Extract __a
-a_match = re.search(r'__a=(\d+)', curl_cmd)
-if a_match:
-    config["__a"] = a_match.group(1)
+friendly_name = None
+fn_match = re.search(r'fb_api_req_friendly_name=([^&\s\'\"]+)', body)
+if fn_match:
+    friendly_name = unquote(fn_match.group(1))
+    print(f"  ✓ Query name: {friendly_name}")
+    if "Mutation" in friendly_name:
+        print("")
+        print("  ╔═══════════════════════════════════════════════════════╗")
+        print("  ║  ⚠  WARNING: This looks like a MUTATION, not a      ║")
+        print("  ║     search QUERY. You may have copied the wrong      ║")
+        print("  ║     graphql request. Look for one ending in 'Query'  ║")
+        print("  ║     with 'Search' or 'Marketplace' in the name.     ║")
+        print("  ╚═══════════════════════════════════════════════════════╝")
+        print("")
 
-# Extract __req
-req_match = re.search(r'__req=(\w+)', curl_cmd)
-if req_match:
-    config["__req"] = req_match.group(1)
+user_id = extract(r'__user=(\d+)', body, "user_id")
+if user_id:
+    print(f"  ✓ user_id: {user_id}")
 
-# Extract __hs
-hs_match = re.search(r'__hs=([^&\s]+)', curl_cmd)
-if hs_match:
-    config["__hs"] = hs_match.group(1)
+extract(r'lsd=([^&\s\'\"]+)', body, "lsd")
+extract(r'jazoest=(\d+)', body, "jazoest")
+extract(r'__a=(\d+)', body, "__a")
+extract(r'__req=([^&\s\'\"]+)', body, "__req")
+extract(r'__hs=([^&\s\'\"]+)', body, "__hs")
+extract(r'__rev=(\d+)', body, "__rev")
+extract(r'__comet_req=(\d+)', body, "__comet_req")
+extract(r'__spin_r=([^&\s\'\"]+)', body, "__spin_r")
+extract(r'__spin_b=([^&\s\'\"]+)', body, "__spin_b")
+extract(r'__spin_t=([^&\s\'\"]+)', body, "__spin_t")
 
-# Extract __rev
-rev_match = re.search(r'__rev=(\d+)', curl_cmd)
-if rev_match:
-    config["__rev"] = rev_match.group(1)
-
-# Extract __comet_req
-comet_match = re.search(r'__comet_req=(\d+)', curl_cmd)
-if comet_match:
-    config["__comet_req"] = comet_match.group(1)
-
-# Extract lsd
-lsd_match = re.search(r'lsd=([^&\s]+)', curl_cmd)
-if lsd_match:
-    config["lsd"] = lsd_match.group(1)
-    print("  ✓ lsd token extracted")
-
-# Extract jazoest
-jaz_match = re.search(r'jazoest=(\d+)', curl_cmd)
-if jaz_match:
-    config["jazoest"] = jaz_match.group(1)
-
-# Extract __spin_r, __spin_b, __spin_t
-for spin in ['__spin_r', '__spin_b', '__spin_t']:
-    sm = re.search(rf'{spin}=([^&\s]+)', curl_cmd)
-    if sm:
-        config[spin] = sm.group(1)
-
-# Also save the raw curl command for reference
-config["_raw_curl_truncated"] = curl_cmd[:500] + "..."
-
-# Extract variables to get user's location
-vars_match = re.search(r'variables=([^&]+)', curl_cmd)
+# ── Extract location from variables ──
+vars_match = re.search(r'variables=([^&\s\'\"]+)', body)
 if vars_match:
-    from urllib.parse import unquote
     try:
         vars_json = json.loads(unquote(vars_match.group(1)))
         loc = vars_json.get("buyLocation", {})
@@ -232,28 +253,31 @@ if vars_match:
     except Exception:
         pass
 
-# Save config
+# ── Save ──
+config["_friendly_name"] = friendly_name or "unknown"
 config_file = f"{config_dir}/fb_config.json"
 with open(config_file, "w") as f:
     json.dump(config, f, indent=2)
 
-# Also save raw cookies separately for backward compat
 if "cookies" in config:
     with open(f"{config_dir}/fb_cookies.txt", "w") as f:
         f.write(config["cookies"])
 
-# Validation
+# ── Validation ──
 issues = []
 if "cookies" not in config:
-    issues.append("No cookies found")
+    issues.append("No cookies")
 if "fb_dtsg" not in config:
-    issues.append("No fb_dtsg token found")
+    issues.append("No fb_dtsg")
 if "doc_id" not in config:
-    issues.append("No doc_id found")
+    issues.append("No doc_id")
+if friendly_name and "Mutation" in friendly_name:
+    issues.append("Wrong request type (Mutation instead of Query)")
 
 if issues:
     print(f"\n  ⚠ Issues: {', '.join(issues)}")
-    print("  The script may still work, but some requests might fail.")
+    if "Mutation" in str(issues):
+        print("  → Re-run setup and copy the correct request (see Step 4)")
 else:
     print(f"\n  ✓ All critical tokens found!")
 
@@ -261,7 +285,7 @@ print(f"\n  Config saved to: {config_file}")
 PYEOF
 
 echo ""
-echo "═══ STEP 6: Test the connection ═══"
+echo "═══ STEP 7: Test the connection ═══"
 echo ""
 read -p "  Want to run a test search now? (y/n) " TEST_NOW
 
